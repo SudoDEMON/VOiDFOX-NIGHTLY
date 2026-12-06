@@ -136,7 +136,7 @@ Mozilla cannot infer it from the custom VOiDFOX bundle ID.
 
 - `toilet` (for the fancy phase banners — optional but expected by the script)
 - Standard build deps (script checks for: curl, python3, git, clang, ld.lld, jq, xdg-mime, xdg-settings)
-- The Firefox bootstrap will pull the rest (rust, etc.)
+- For the Linux build, `mach artifact toolchain` downloads the Rust compiler and Cargo selected by the Firefox checkout into `~/voidfox-build/toolchains`. This keeps the LLVM reader used by Rust build scripts compatible with Clang's ThinLTO objects.
 - Plenty of RAM, disk space, and time (full optimized build from source)
 
 ### Windows

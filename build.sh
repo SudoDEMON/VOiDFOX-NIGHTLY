@@ -308,7 +308,7 @@ cd "$BUILD_DIR"
 toilet -f wideterm -F border -F metal "PHASE 4: DOWNLOADING BOOTSTRAP + SOURCE"
 
 curl -fL -o bootstrap.py https://raw.githubusercontent.com/mozilla/firefox/main/python/mozboot/bin/bootstrap.py
-python3 bootstrap.py --application-choice=browser --no-interactive
+python3 bootstrap.py --application-choice=browser --no-interactive --no-system-changes
 
 if [[ ! -d "$BUILD_DIR/firefox" ]]; then
   echo "ERROR: $BUILD_DIR/firefox not found. Bootstrap did not clone the source."
@@ -356,7 +356,17 @@ git reset --hard origin/main
 
 toilet -f wideterm -F border -F metal "PHASE 6: MOZCONFIG FOR 9950X3D + WAYLAND"
 
+# Cargo build scripts also link Clang ThinLTO objects. Use Firefox CI's
+# revision-selected Rust so its LLVM reader and linker understand them.
+mkdir -p "$BUILD_DIR/toolchains"
+(
+  cd "$BUILD_DIR/toolchains"
+  "$BUILD_DIR/firefox/mach" artifact toolchain --from-build linux64-rust
+)
+
 cat > mozconfig << 'EOF'
+ac_add_options RUSTC="$topsrcdir/../toolchains/rustc/bin/rustc"
+ac_add_options CARGO="$topsrcdir/../toolchains/rustc/bin/cargo"
 mk_add_options "export RUSTFLAGS=-C target-cpu=znver5 -C codegen-units=1"
 
 ac_add_options --enable-application=browser
@@ -396,6 +406,10 @@ cat mozconfig
 toilet -f wideterm -F border -F metal "PHASE 7: CLOBBER AND BUILD"
 
 ./mach clobber
+# PGO launches an instrumented Firefox even in an unattended build shell.
+if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+  export MOZ_HEADLESS=1
+fi
 ./mach build
 
 TOP_OBJDIR="$(
