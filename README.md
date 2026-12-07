@@ -12,16 +12,15 @@ This repo holds the build recipes used to produce personalized Firefox nightly b
 
 The heart of the project is [build.sh](build.sh) — an opinionated, self-contained bash script that:
 
-- Nukes previous build/wrap dirs for clean slate
-- Runs Mozilla's bootstrap.py to get Firefox source
-- Syncs to latest main
-- Writes a tuned `mozconfig` (znver5 / 9950X3D specific, thin LTO, PGO enabled, explicit GTK X11+Wayland backends, stripped, no debug/tests/crashreporter/updater)
-- Builds with `./mach build`
-- Installs a custom SVG icon
-- Fetches and policy-installs the "icy-void-oled" theme addon
-- Creates a small wrapper `~/voidfox/run.sh` that defaults to Wayland + proper MOZ_APP_REMOTINGNAME for KDE window grouping, plus X11/safe-mode/graphics-log diagnostic wrappers
-- Creates a `.desktop` entry, sets it as default browser for http/https/pdf via xdg
-- Refreshes all the KDE/icon/mime caches (including kbuildsycoca*)
+- Validates paths, required tools, and icon before doing any destructive work
+- Nukes `~/voidfox-build` for a clean source/build slate while keeping the previous installed app under `~/voidfox/app` intact until the new build succeeds
+- Clones `https://github.com/mozilla-firefox/firefox` (`main`) and runs `./mach --no-interactive bootstrap --application-choice=browser --no-system-changes --no-agentic-tools`
+- Downloads Firefox CI's revision-selected Rust toolchain (`linux64-rust`) into `~/voidfox-build/toolchains`
+- Writes a release-tuned `mozconfig` (`--enable-release`, znver5 / 9950X3D specific, cross-language ThinLTO `--enable-lto=thin,cross`, full 3-stage `MOZ_PGO=1`, explicit GTK X11+Wayland backends, stripped, `--disable-debug-symbols`, no debug/tests/crashreporter/updater)
+- Builds with `./mach build` and packages with `./mach package` (applying PGO's `jarlog/en-US.log` into `omni.ja`)
+- Installs the packaged app atomically into `~/voidfox/app`, applies the `"icy-void-oled"` extension policy (`policies.json`), and installs the custom SVG icon
+- Creates `~/voidfox/run.sh` (Wayland default + `MOZ_APP_REMOTINGNAME` for KDE window grouping) plus X11/safe-mode/graphics-log diagnostic wrappers
+- Creates a `.desktop` entry (`%U`), safely strips stale `userapp-Nightly-*.desktop` tokens from `mimeapps.list` without dropping sibling handlers, sets default browser handlers for http/https/html/pdf via xdg, and refreshes KDE/icon/mime caches
 
 After a successful run you launch via the app menu ("VOiDFOX") or `~/voidfox/run.sh`.
 
@@ -134,10 +133,10 @@ Mozilla cannot infer it from the custom VOiDFOX bundle ID.
 
 ### Linux
 
-- `toilet` (for the fancy phase banners — optional but expected by the script)
-- Standard build deps (script checks for: curl, python3, git, clang, ld.lld, jq, xdg-mime, xdg-settings)
-- For the Linux build, `mach artifact toolchain` downloads the Rust compiler and Cargo selected by the Firefox checkout into `~/voidfox-build/toolchains`. This keeps the LLVM reader used by Rust build scripts compatible with Clang's ThinLTO objects.
-- Plenty of RAM, disk space, and time (full optimized build from source)
+- `toilet` (optional — used for the fancy phase banners; falls back to plain headers if absent)
+- Standard host deps (script checks for: `curl`, `python3` >= 3.10, `git`, `make`, `jq`, `xdg-mime`, `xdg-settings`; Clang and `ld.lld` are bootstrapped into `~/.mozbuild/clang`)
+- For the Linux build, `mach artifact toolchain` downloads the Rust toolchain (`rustc`, `cargo`, `rustdoc`, `rustfmt`) selected by the Firefox checkout into `~/voidfox-build/toolchains`. This keeps Rust's LLVM version matched with Clang for cross-language ThinLTO (`--enable-lto=thin,cross`).
+- Plenty of RAM, disk space, and time (full optimized PGO+ThinLTO build from source)
 
 ### Windows
 
@@ -163,6 +162,7 @@ Linux:
 ```bash
 cd ~/Projects/VoidFOX
 ./build.sh --doctor
+./build.sh --dry-run
 ./build.sh --help
 ./build.sh --reset-risky-prefs
 ./build.sh
@@ -179,9 +179,9 @@ cd $env:USERPROFILE\Documents\Projects\VOiDFOX-NIGHTLY-WINDOWS
 
 The Linux script is deliberately loud and theatrical. Both scripts refuse unsafe path operations before deleting build/install directories.
 
-**Warning**: `build.sh` does `rm -rf` of the previous Linux build dirs every time. It also modifies your user XDG defaults and mime handlers. `build-windows.ps1` removes only the Windows-specific build/install dirs under `%USERPROFILE%` unless `-NoClobber` is used.
+**Warning**: `build.sh` does `rm -rf` of `~/voidfox-build` every time, while keeping `~/voidfox/app` intact until the new build and package succeed. It also modifies your user XDG defaults and mime handlers. `build-windows.ps1` removes only the Windows-specific build/install dirs under `%USERPROFILE%` unless `-NoClobber` is used.
 
-`./build.sh --doctor` is non-destructive. Use it first when diagnosing the current local build/profile.
+`./build.sh --doctor` and `./build.sh --dry-run` are non-destructive. Use them first when diagnosing the current local build/profile or verifying paths and generated `mozconfig`.
 
 `.\build-windows.ps1 -Doctor` is non-destructive. Use it first before installing prerequisites or starting a multi-hour Windows build.
 
@@ -223,10 +223,11 @@ media.navigator.mediadatadecoder_vp8_hardware_enabled
 - Profile: `~/.config/mozilla/firefox/drjzrsph.VOID` (can override with `PROFILE_DIR=... ./build.sh`)
 - Icon source: `icon.svg` (shipped in this repo, next to build.sh; override with `ICON_SOURCE=...`)
 - Installed icon name: `voidfox`
-- Build dir: `~/voidfox-build`
-- Wrapper/install dir: `~/voidfox`
+- Build dir (nuked on every build): `~/voidfox-build`
+- Wrapper/install dir: `~/voidfox` (packaged Firefox app installed atomically into `~/voidfox/app`)
 - Runtime diagnostics/log scratch dir: `~/voidfox-diagnostics` (can override with `VOIDFOX_DIAG_DIR=...`)
-- CPU opts: znver5 (Zen 5 / 9950X3D), -O3 etc.
+- Optional overrides: `VOIDFOX_JOBS=...` (default lets `mach` choose RAM-aware parallelism), `VOIDFOX_PGO_HEADLESS=1`, `VOIDFOX_ALLOW_RUNNING=1`
+- CPU/build opts: `--enable-release`, `znver5` (Zen 5 / 9950X3D), `-O3 -march=znver5 -mtune=znver5 -fno-semantic-interposition`, `RUSTFLAGS="-C target-cpu=znver5"`, `--enable-lto=thin,cross`, `MOZ_PGO=1`, `--disable-debug-symbols`, `--enable-strip`
 - Many Firefox features intentionally disabled for a lean build
 
 ### Windows
@@ -253,16 +254,14 @@ The GitHub remote (origin) is https://github.com/SudoDEMON/VOiDFOX-NIGHTLY (SSH:
 
 ## Future Work
 
-- Add `DRY_RUN=1` (or `--dry-run`) support so generated files and path decisions can be validated without a full multi-hour build
 - Add a Windows dry-run mode after the first successful Windows bootstrap/build cycle
 - Decide whether Windows default-browser registration is worth implementing, and if so handle it as an explicit separate command
-- Harden TOP_OBJDIR extraction and add more upfront soft checks (disk space, additional tools like gtk-update-icon-cache)
+- Add more upfront soft checks (e.g., disk space)
 - Write build provenance info (recipe git hash, date, key flags) into the wrapper dir after each successful run
 - Improve profile ergonomics (better docs + perhaps a helper to discover the on-disk dir name)
-- Clarify PGO behavior in comments/docs (MOZ_PGO=1 + `./mach build` triggers automated instrument+train+optimize)
 - Extract reusable parts / make more portable where sensible (without breaking the "single ./build.sh" contract)
 - Possibly publish the mozconfig / policy bits separately
-- Keep it in sync with upstream Firefox changes that affect custom builds (bootstrap.py, mach environment format, etc.)
+- Keep it in sync with upstream Firefox changes that affect custom builds (`mach bootstrap`, `mach environment` format, etc.)
 
 Run `./build.sh` at your own risk / for your own hardware.
 
