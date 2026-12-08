@@ -98,6 +98,8 @@ Usage:
                              while keeping ${APP_DIR} intact until the new build succeeds.
   ./build.sh --dry-run       Validate paths/tools/icon and print the generated mozconfig
                              without deleting, downloading, or compiling anything.
+  ./build.sh --install-desktop
+                             Refresh launchers, the desktop entry and icon for the packaged app.
   ./build.sh --doctor        Run non-destructive checks for the current build/install/profile.
   ./build.sh --reset-risky-prefs
                              Back up prefs.js and remove known risky graphics/video
@@ -190,6 +192,17 @@ validate_icon_source() {
       return 1
       ;;
   esac
+
+  python3 - "$ICON_SOURCE" << 'PY'
+import sys
+from xml.etree import ElementTree
+
+try:
+    if ElementTree.parse(sys.argv[1]).getroot().tag != "{http://www.w3.org/2000/svg}svg":
+        raise ValueError("expected an SVG root element")
+except (OSError, ElementTree.ParseError, ValueError) as error:
+    sys.exit(f"ERROR: Invalid SVG {sys.argv[1]}: {error}")
+PY
 }
 
 check_python_version() {
@@ -880,7 +893,7 @@ if (( has_profile_or_meta_arg == 0 )); then
   set -- --profile "\$PROFILE_DIR" "\$@"
 fi
 
-exec "\$FFBIN" "\$@"
+exec "\$FFBIN" --name ${desktop_id_q} --class ${desktop_id_q} "\$@"
 EOF
 
   cat > "$WRAP_DIR/run-x11.sh" << EOF
@@ -941,17 +954,112 @@ EOF
   chmod 0644 "$desktop_file"
 }
 
+install_desktop_integration() {
+  local icon_theme="${XDG_DATA_HOME}/icons/hicolor"
+  local icon_dest="${icon_theme}/scalable/apps/${ICON_NAME}.svg"
+  local desktop_file="${XDG_DATA_HOME}/applications/${DESKTOP_ID}.desktop"
+  local cache_tool=""
+
+  validate_paths
+  validate_icon_source
+  if [[ ! -x "${APP_DIR}/firefox" ]]; then
+    echo "ERROR: Packaged browser missing or not executable: ${APP_DIR}/firefox" >&2
+    return 1
+  fi
+
+  if [[ ! -f "${icon_theme}/index.theme" ]]; then
+    install -Dm 0644 /usr/share/icons/hicolor/index.theme "${icon_theme}/index.theme"
+  fi
+  if [[ ! "$ICON_SOURCE" -ef "$icon_dest" ]]; then
+    install -Dm 0644 -- "$ICON_SOURCE" "$icon_dest"
+  fi
+
+  write_wrappers
+  write_desktop_entry "$desktop_file"
+  if command -v desktop-file-validate >/dev/null 2>&1; then
+    desktop-file-validate "$desktop_file"
+  fi
+
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t "$icon_theme" ||
+      echo "WARN: gtk-update-icon-cache failed for ${icon_theme}" >&2
+  fi
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "${XDG_DATA_HOME}/applications" ||
+      echo "WARN: update-desktop-database failed for ${XDG_DATA_HOME}/applications" >&2
+  fi
+  for cache_tool in kbuildsycoca6 kbuildsycoca5 kbuildsycoca; do
+    if command -v "$cache_tool" >/dev/null 2>&1; then
+      "$cache_tool" || echo "WARN: ${cache_tool} failed" >&2
+      break
+    fi
+  done
+
+  echo "Desktop file: ${desktop_file}"
+  echo "Icon installed: ${icon_dest}"
+}
+
+launch_speedometer() {
+  if [[ -z "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then
+    echo "INFO: No graphical display. Skipping Speedometer 3.1."
+    return 0
+  fi
+
+  local browser="${APP_DIR}/firefox"
+  local policy="${APP_DIR}/distribution/policies.json"
+  local theme_install_pref=""
+  if [[ -f "$policy" ]]; then
+    # Firefox records the exact Extensions.Install list in this preference.
+    # Seed it only in the benchmark profile to skip the packaged theme install.
+    theme_install_pref="$(jq -r '
+      .policies.Extensions.Install // empty
+      | "user_pref(\"browser.policies.runOncePerModification.extensionsInstall\", \(tojson | @json));"
+    ' "$policy")"
+  fi
+
+  setsid bash -euc '
+    TMP_PROFILE="$(mktemp -d "${TMPDIR:-/tmp}/voidfox-speedometer.XXXXXX")"
+    trap "rm -rf -- \"\$TMP_PROFILE\"" EXIT
+
+    if [[ -n "${DISPLAY:-}" ]]; then
+      export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
+    fi
+    export HOME="$TMP_PROFILE/home"
+    export XDG_CONFIG_HOME="$HOME/.config"
+    export XDG_CACHE_HOME="$HOME/.cache"
+    export XDG_DATA_HOME="$HOME/.local/share"
+    export XDG_STATE_HOME="$HOME/.local/state"
+    mkdir -p "$HOME"
+
+    cat > "$TMP_PROFILE/user.js" << "PREFS"
+user_pref("extensions.enabledScopes", 1);
+user_pref("extensions.installDistroAddons", false);
+user_pref("extensions.systemAddon.update.enabled", false);
+PREFS
+    if [[ -n "$3" ]]; then
+      printf "%s\n" "$3" >> "$TMP_PROFILE/user.js"
+    fi
+
+    export MOZ_APP_REMOTINGNAME="$2"
+    "$1" --name "$2" --class "$2" -no-remote -profile "$TMP_PROFILE" \
+      "https://browserbench.org/Speedometer3.1/"
+  ' bash "$browser" "$DESKTOP_ID" "$theme_install_pref" </dev/null >/dev/null 2>&1 &
+  echo "Starting Speedometer 3.1 with a temporary profile."
+}
+
 scrub_mimeapps_file() {
   local mimeapps_file="$1"
-  [[ -f "$mimeapps_file" ]] || return 0
+  shift
+  [[ -f "$mimeapps_file" && $# -gt 0 ]] || return 0
 
-  python3 - "$mimeapps_file" << 'PY'
+  python3 - "$mimeapps_file" "$@" << 'PY'
 import os
 import stat
 import sys
 import tempfile
 
 orig_path = sys.argv[1]
+stale_ids = set(sys.argv[2:])
 real_path = os.path.realpath(orig_path)
 
 with open(real_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -967,15 +1075,11 @@ for line in lines:
         continue
 
     key, rhs = line.split("=", 1)
-    if "userapp-Nightly-" not in rhs:
-        out_lines.append(line)
-        continue
-
     newline = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
     rhs_body = rhs.rstrip("\r\n")
     had_trailing_semi = rhs_body.endswith(";")
     handlers = [h for h in rhs_body.split(";") if h]
-    kept = [h for h in handlers if not h.startswith("userapp-Nightly-")]
+    kept = [h for h in handlers if h not in stale_ids]
 
     if len(kept) == len(handlers):
         out_lines.append(line)
@@ -1055,6 +1159,10 @@ main() {
     --dry-run|dry-run)
       run_dry_run
       exit $?
+      ;;
+    --install-desktop)
+      install_desktop_integration
+      exit 0
       ;;
     --doctor|doctor)
       run_doctor
@@ -1225,18 +1333,9 @@ EOF
   print_build_config_summary "${top_objdir}/config.status.json"
 
   # =========================
-  # Phase 8: Install icon
+  # Phase 8: Stage packaged app + theme policy
   # =========================
-  banner "PHASE 8: INSTALL ICON"
-
-  local icon_dest="${XDG_DATA_HOME}/icons/hicolor/scalable/apps/${ICON_NAME}.svg"
-  mkdir -p "$(dirname -- "$icon_dest")"
-  install -m 0644 -- "$ICON_SOURCE" "$icon_dest"
-
-  # =========================
-  # Phase 9: Stage packaged app + theme policy
-  # =========================
-  banner "PHASE 9: INSTALLING APP + ICY VOID OLED THEME"
+  banner "PHASE 8: INSTALLING APP + ICY VOID OLED THEME"
 
   local addon_slug="icy-void-oled"
   local xpi_url=""
@@ -1246,33 +1345,34 @@ EOF
   install_staged_app "$staged_app" "$xpi_url"
 
   # =========================
-  # Phase 10: Create run wrappers
+  # Phase 9: Install desktop integration
   # =========================
-  banner "PHASE 10: CREATE RUN WRAPPER"
+  banner "PHASE 9: INSTALL DESKTOP INTEGRATION"
 
-  write_wrappers
-  cat "$WRAP_DIR/run.sh"
-  ls -l "$WRAP_DIR"/run*.sh
+  install_desktop_integration
 
   # =========================
-  # Phase 11: Create desktop entry
+  # Phase 10: Set defaults
   # =========================
-  banner "PHASE 11: CREATE KDE DESKTOP ENTRY"
-
-  local desktop_file="${XDG_DATA_HOME}/applications/${DESKTOP_ID}.desktop"
-  write_desktop_entry "$desktop_file"
-  cat "$desktop_file"
-
-  # =========================
-  # Phase 12: Set defaults
-  # =========================
-  banner "PHASE 12: SETTING VOiDFOX DEFAULTS"
-
-  rm -f -- "${XDG_DATA_HOME}/applications"/userapp-Nightly-*.desktop
+  banner "PHASE 10: SETTING VOiDFOX DEFAULTS"
 
   local f=""
+  local exec_line=""
+  local stale_desktops=()
+  for f in "${XDG_DATA_HOME}/applications"/userapp-Nightly-*.desktop; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    exec_line="$(sed -n 's/^Exec=//p' "$f")"
+    case "$exec_line" in
+      "${WRAP_DIR}/run.sh"|"\"${WRAP_DIR}/run.sh\""|"${WRAP_DIR}/run.sh "*|"\"${WRAP_DIR}/run.sh\" "*|\
+      "${APP_DIR}/firefox"|"\"${APP_DIR}/firefox\""|"${APP_DIR}/firefox "*|"\"${APP_DIR}/firefox\" "*)
+        rm -- "$f"
+        stale_desktops+=("${f##*/}")
+        echo "Removed duplicate VOiDFOX desktop entry: ${f}"
+        ;;
+    esac
+  done
   for f in "${XDG_CONFIG_HOME}/mimeapps.list" "${XDG_DATA_HOME}/applications/mimeapps.list"; do
-    scrub_mimeapps_file "$f"
+    scrub_mimeapps_file "$f" "${stale_desktops[@]}"
   done
 
   local mime=""
@@ -1285,25 +1385,9 @@ EOF
   xdg-settings set default-web-browser "${DESKTOP_ID}.desktop" || true
 
   # =========================
-  # Phase 13: Refresh desktop caches
+  # Phase 11: Verify defaults
   # =========================
-  banner "PHASE 13: REFRESH KDE CACHES"
-
-  gtk-update-icon-cache -f -t "${XDG_DATA_HOME}/icons/hicolor" 2>/dev/null || true
-  update-desktop-database "${XDG_DATA_HOME}/applications" 2>/dev/null || true
-
-  if command -v kbuildsycoca6 >/dev/null 2>&1; then
-    kbuildsycoca6 || echo "WARN: kbuildsycoca6 failed (expected in headless/no-DBus sessions)." >&2
-  elif command -v kbuildsycoca5 >/dev/null 2>&1; then
-    kbuildsycoca5 || echo "WARN: kbuildsycoca5 failed (expected in headless/no-DBus sessions)." >&2
-  elif command -v kbuildsycoca >/dev/null 2>&1; then
-    kbuildsycoca || echo "WARN: kbuildsycoca failed (expected in headless/no-DBus sessions)." >&2
-  fi
-
-  # =========================
-  # Phase 14: Verify defaults
-  # =========================
-  banner "PHASE 14: VERIFY DEFAULTS"
+  banner "PHASE 11: VERIFY DEFAULTS"
 
   local expected_desktop="${DESKTOP_ID}.desktop"
   local actual=""
@@ -1333,8 +1417,6 @@ EOF
   echo "Run it from KDE app launcher: ${APP_NAME}"
   echo "Or from terminal: ${WRAP_DIR}/run.sh"
   echo "Installed app: ${APP_DIR}"
-  echo "Desktop file: ${desktop_file}"
-  echo "Icon installed: ${icon_dest}"
   if (( verify_warnings > 0 )); then
     echo "NOTE: ${verify_warnings} desktop default check(s) did not match ${expected_desktop} (normal in headless/SSH sessions)."
   fi
@@ -1348,6 +1430,8 @@ EOF
   echo
   echo "Important: do not use Firefox/Nightly's internal 'Set as default browser' button yet."
   echo "It can regenerate userapp-Nightly-*.desktop and bypass the VOiDFOX wrapper."
+
+  launch_speedometer
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

@@ -353,12 +353,12 @@ class LinuxBuildScriptTests(unittest.TestCase):
             r2 = subprocess.run([str(wrap / "run.sh"), "--version"], capture_output=True, text=True)
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertNotIn("--profile", r2.stdout)
-            self.assertIn("ARGS=--version", r2.stdout)
+            self.assertIn("ARGS=--name voidfox --class voidfox --version", r2.stdout)
 
             r3 = subprocess.run([str(wrap / "run.sh"), "-P", "alt"], capture_output=True, text=True)
             self.assertEqual(r3.returncode, 0, r3.stderr)
             self.assertNotIn("--profile", r3.stdout)
-            self.assertIn("ARGS=-P alt", r3.stdout)
+            self.assertIn("ARGS=--name voidfox --class voidfox -P alt", r3.stdout)
 
             r_x11 = subprocess.run([str(wrap / "run-x11.sh")], capture_output=True, text=True)
             self.assertIn("WAYLAND=0", r_x11.stdout)
@@ -405,7 +405,10 @@ class LinuxBuildScriptTests(unittest.TestCase):
             link_file.parent.mkdir(parents=True)
             link_file.symlink_to(real_file)
 
-            res = source_and_run(f'scrub_mimeapps_file "{link_file}"', env=env)
+            res = source_and_run(
+                f'scrub_mimeapps_file "{link_file}" userapp-Nightly-1111.desktop userapp-Nightly-2222.desktop',
+                env=env,
+            )
             self.assertEqual(res.returncode, 0, res.stderr)
 
             self.assertTrue(link_file.is_symlink())
@@ -414,7 +417,7 @@ class LinuxBuildScriptTests(unittest.TestCase):
                 real_file.read_text(),
                 "[Default Applications]\n"
                 "text/html=voidfox.desktop;chromium.desktop;\n"
-                "application/pdf=okular.desktop;\n"
+                "application/pdf=okular.desktop;userapp-Nightly-3333.desktop;\n"
                 "[Added Associations]\n"
                 "text/plain=kate.desktop;\n",
             )
@@ -492,6 +495,15 @@ class LinuxBuildScriptTests(unittest.TestCase):
             )
             res_forced = source_and_run("display_is_reachable", env=env_forced)
             self.assertNotEqual(res_forced.returncode, 0)
+
+    def test_speedometer_skips_without_a_display(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            env = make_env(home, DISPLAY="", WAYLAND_DISPLAY="", TMPDIR=tmp)
+            res = source_and_run("launch_speedometer", env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("No graphical display. Skipping Speedometer 3.1.", res.stdout)
+            self.assertEqual(list(home.iterdir()), [])
 
 
 if __name__ == "__main__":

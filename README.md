@@ -20,9 +20,11 @@ The heart of the project is [build.sh](build.sh) — an opinionated, self-contai
 - Builds with `./mach build` and packages with `./mach package` (applying PGO's `jarlog/en-US.log` into `omni.ja`)
 - Installs the packaged app atomically into `~/voidfox/app`, applies the `"icy-void-oled"` extension policy (`policies.json`), and installs the custom SVG icon
 - Creates `~/voidfox/run.sh` (Wayland default + `MOZ_APP_REMOTINGNAME` for KDE window grouping) plus X11/safe-mode/graphics-log diagnostic wrappers
-- Creates a `.desktop` entry (`%U`), safely strips stale `userapp-Nightly-*.desktop` tokens from `mimeapps.list` without dropping sibling handlers, sets default browser handlers for http/https/html/pdf via xdg, and refreshes KDE/icon/mime caches
+- Installs `voidfox.desktop` and the user hicolor theme icon, refreshes KDE, icon and desktop caches, and sets the default browser handlers via XDG
+- Opens Speedometer 3.1 after a successful build and install when a graphical display is available. It launches the packaged browser in a detached session with a temporary profile, excludes add-ons from that profile, and removes the profile when the benchmark window closes.
 
 After a successful run you launch via the app menu ("VOiDFOX") or `~/voidfox/run.sh`.
+Run `./build.sh --install-desktop` to refresh the launchers, desktop entry, icon and caches for an existing installation.
 
 ## Windows Build Script
 
